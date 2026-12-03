@@ -4,6 +4,16 @@ const ALLOWED_ORIGINS = [
   'https://images.foss.wiki',
 ];
 
+// Browser TTL: browser caches can't be purged, so keep it short.
+const BROWSER_CACHE_CONTROL = 'public, max-age=300';
+
+// Edge TTL: purged by MultiPurge on re-upload/delete, so it can be long.
+const EDGE_CACHE_CONTROL = 'public, max-age=86400';
+
+// Objects larger than this are streamed straight from R2 and not cached,
+// because tee()-ing a huge stream buffers it in memory.
+const MAX_CACHEABLE_BYTES = 50 * 1024 * 1024;
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, HEAD',
   'Access-Control-Allow-Headers': '*',
@@ -86,6 +96,10 @@ function corsHeaders(origin) {
   return { ...CORS_HEADERS, 'Access-Control-Allow-Origin': origin, Vary: 'Origin' };
 }
 
+function applyCors(headers, origin) {
+  for (const [k, v] of Object.entries(corsHeaders(origin))) headers.set(k, v);
+}
+
 function errorPage(status) {
   return new Response(ERROR_HTML[status], {
     status,
@@ -103,8 +117,39 @@ function isRestricted(key) {
   });
 }
 
+// HEAD responses
+function objectHeaders(object, origin) {
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set('ETag', object.httpEtag);
+  headers.set('Cache-Control', BROWSER_CACHE_CONTROL);
+  applyCors(headers, origin);
+  return headers;
+}
+
+function storedHeaders(object) {
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set('ETag', object.httpEtag);
+  headers.set('Content-Length', String(object.size));
+  headers.set('Cache-Control', EDGE_CACHE_CONTROL);
+  return headers;
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch || !etag) return false;
+  if (ifNoneMatch.trim() === '*') return true;
+  const norm = (s) => s.trim().replace(/^W\//, '');
+  return ifNoneMatch.split(',').some((t) => norm(t) === norm(etag));
+}
+
+function notModified(headers) {
+  headers.delete('Content-Length');
+  return new Response(null, { status: 304, headers });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const key = url.pathname.slice(1);
     const origin = request.headers.get('Origin') ?? '';
@@ -122,10 +167,14 @@ export default {
     if (isRestricted(key)) return errorPage(403);
 
     // Clankers are fine to access, Cloudflare will block AI scrapers and absorb traffic
-    if (key === "robots.txt") {
-      return new Response("User-agent: *\nAllow: /", {
+    if (key === 'robots.txt') {
+      return new Response('User-agent: *\nAllow: /', {
         status: 200,
-        headers: { 'Content-Type': 'text/plain; charset=UTF-8', ...corsHeaders(origin) },
+        headers: {
+          'Content-Type': 'text/plain; charset=UTF-8',
+          'Cache-Control': 'public, max-age=86400',
+          ...corsHeaders(origin),
+        },
       });
     }
 
@@ -133,14 +182,64 @@ export default {
       return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD, OPTIONS' } });
     }
 
+    if (!key) return errorPage(404);
+
+    if (method === 'HEAD') {
+      const object = await env.FOSSWIKI_BUCKET.head(key);
+      if (!object) return errorPage(404);
+      const headers = objectHeaders(object, origin);
+      headers.set('Content-Length', String(object.size));
+      return new Response(null, { headers });
+    }
+
+    const ifNoneMatch = request.headers.get('If-None-Match');
+    const cache = caches.default;
+    const cacheKey = new Request(url.origin + url.pathname, { method: 'GET' });
+
+    // Edge cache
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const headers = new Headers(cached.headers);
+      headers.set('Cache-Control', BROWSER_CACHE_CONTROL);
+      applyCors(headers, origin);
+      if (etagMatches(ifNoneMatch, cached.headers.get('ETag'))) return notModified(headers);
+      return new Response(cached.body, { status: 200, headers });
+    }
+
+    // Miss
     const object = await env.FOSSWIKI_BUCKET.get(key);
     if (!object) return errorPage(404);
 
-    const headers = new Headers(corsHeaders(origin));
-    object.writeHttpMetadata(headers);
-    headers.set('ETag', object.httpEtag);
-    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    const clientHeaders = new Headers();
+    object.writeHttpMetadata(clientHeaders);
+    clientHeaders.set('ETag', object.httpEtag);
+    clientHeaders.set('Content-Length', String(object.size));
+    clientHeaders.set('Cache-Control', BROWSER_CACHE_CONTROL);
+    applyCors(clientHeaders, origin);
 
-    return new Response(method === 'HEAD' ? null : object.body, { headers });
+    const notModifiedForClient = etagMatches(ifNoneMatch, object.httpEtag);
+
+    // Too big to cache
+    if (object.size > MAX_CACHEABLE_BYTES) {
+      if (notModifiedForClient) {
+        await object.body.cancel();
+        return notModified(clientHeaders);
+      }
+      return new Response(object.body, { headers: clientHeaders });
+    }
+
+    // Cacheable
+    const [toCache, toClient] = object.body.tee();
+    ctx.waitUntil(
+      cache
+        .put(cacheKey, new Response(toCache, { status: 200, headers: storedHeaders(object) }))
+        .catch((e) => console.error('cache.put failed', key, String(e)))
+    );
+
+    if (notModifiedForClient) {
+      await toClient.cancel();
+      return notModified(clientHeaders);
+    }
+    return new Response(toClient, { headers: clientHeaders });
   },
 };
